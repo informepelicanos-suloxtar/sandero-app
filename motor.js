@@ -10,7 +10,7 @@
  */
 (() => {
 "use strict";
-const VERSION = "f8b4a59f41";
+const VERSION = "83125e1036";
 const PY = ["pids.py", "averias.py", "diagnostico.py", "analisis.py", "rutas.py", "deposito.py", "servidor.py", "elm327.py", "simulador.py", "movil_py.py"];
 const espera = ms => new Promise(r => setTimeout(r, ms));
 const h2 = n => n.toString(16).toUpperCase().padStart(2, "0");
@@ -321,13 +321,36 @@ class ELM327 {
     if (!r.length) throw new ErrorLector("El lector no contesta (ni siquiera a los comandos básicos). Puede estar ocupado con otro "
       + "aparato: cierra las otras apps del coche del móvil y apaga el Bluetooth del Mac. Luego desenchufa y enchufa el lector.");
     const version = r.find(l => l.toUpperCase().includes("ELM")) || r.join(" ");
-    for (const c of ["ATE0", "ATL0", "ATS0", "ATH0", "ATAT1"]) await this.comando(c);
-    await this.comando("ATSP0");
+    for (const c of ["ATE0", "ATL0", "ATS0", "ATH0", "ATAT1", "ATST64"]) await this.comando(c);
     this.info.version = version || "desconocida";
-    r = await this.comando("0100", 15000);  // el KWP2000 tarda unos segundos en despertar
-    const texto = r.join(" ").toUpperCase();
-    if (ERRORES.some(e => texto.includes(e)) || texto.includes("NO DATA") || !this.hex(r).length)
-      throw new ErrorLector("El lector responde pero el coche no. Pon el contacto (o arranca el motor) y vuelve a probar.");
+    // Primero búsqueda automática (ATSP0); si falla (frecuente en Mercedes CAN/K-line o clones ELM327),
+    // prueba protocolos OBD-II uno a uno y direccionamiento directo al motor CAN (7E0).
+    const intentos = [
+      ["ATSP0", null, 16000, "auto"],
+      ["ATSP6", null, 5000, "CAN 11/500"],
+      ["ATSP7", null, 5000, "CAN 29/500"],
+      ["ATSP5", null, 6000, "KWP rápido"],
+      ["ATSP4", null, 8000, "KWP 5-baud"],
+      ["ATSP3", null, 8000, "ISO 9141-2"],
+      ["ATSP8", null, 5000, "CAN 11/250"],
+      ["ATSP6", "ATSH7E0", 5000, "CAN 7E0"],
+    ];
+    let ok = false, ultimo = "";
+    for (const [sp, sh, ms, etiq] of intentos) {
+      await this.comando(sp, 2000);
+      if (sh) await this.comando(sh, 2000);
+      r = await this.comando("0100", ms);
+      if (this.todasModo01(r, 0x00).some(d => d.length >= 4)) { ok = true; break; }
+      const txt = r.join(" ").trim();
+      ultimo = `${etiq}: ${txt.slice(0, 45) || "sin respuesta"}`;
+      if (!txt || /SEARCHING/i.test(txt)) await this.comando("AT", 1000);  // cancelar búsqueda colgada
+      if (sh) await this.comando("ATSH7DF", 2000);
+    }
+    if (!ok) {
+      throw new ErrorLector("El lector responde (" + this.info.version + "), pero el coche no contesta en ningún protocolo OBD-II. "
+        + "Pon el contacto en posición 2 (testigos encendidos) o arranca el motor y vuelve a probar. "
+        + "Si el coche es anterior a 2001 (gasolina) o 2004 (diésel), puede no llevar OBD-II estándar. [" + ultimo + "]");
+    }
     const proto = (await this.comando("ATDPN")).join("").toUpperCase().replace(/^A+/, "");
     this.es_can = ["6", "7", "8", "9"].includes(proto);
     this.info.protocolo = (await this.comando("ATDP")).join(" ");
@@ -340,10 +363,12 @@ class ELM327 {
     const s = new Set();
     let base = 0x00, resp = primera;
     while (true) {
-      const d = this.datosModo01(resp, base);
-      if (!d || d.length < 4) break;
-      const mascara = ((d[0] << 24) | (d[1] << 16) | (d[2] << 8) | d[3]) >>> 0;
-      for (let i = 0; i < 32; i++) if (mascara & (2 ** (31 - i))) s.add(base + i + 1);
+      const listas = this.todasModo01(resp, base).filter(d => d.length >= 4);
+      if (!listas.length) break;
+      for (const d of listas) {
+        const mascara = ((d[0] << 24) | (d[1] << 16) | (d[2] << 8) | d[3]) >>> 0;
+        for (let i = 0; i < 32; i++) if (mascara & (2 ** (31 - i))) s.add(base + i + 1);
+      }
       const sig = base + 0x20;
       if (!s.has(sig) || sig > 0xC0) break;
       base = sig;
@@ -352,13 +377,20 @@ class ELM327 {
     return s;
   }
 
-  datosModo01(lineas, pid, modo = "41") {
-    const cab = `${modo}${h2(pid)}`;
-    for (const l of this.hex(lineas)) {
-      if (l.startsWith(cab)) { const resto = l.slice(cab.length); return bytesDeHex(resto.slice(0, Math.floor(resto.length / 2) * 2)); }
+  todasModo01(lineas, pid, modo = "41") {
+    const cab = `${modo}${h2(pid)}`, out = [];
+    for (let l of this.hex(lineas)) {
+      if (!l.startsWith(cab)) {
+        const m = l.match(/^(?:7E[89A-F]|18DAF1[0-9A-F]{2})[0-9A-F]{2}(.+)$/);
+        if (m && m[1].startsWith(cab)) l = m[1]; else continue;
+      }
+      const resto = l.slice(cab.length);
+      out.push(bytesDeHex(resto.slice(0, Math.floor(resto.length / 2) * 2)));
     }
-    return null;
+    return out;
   }
+
+  datosModo01(lineas, pid, modo = "41") { return this.todasModo01(lineas, pid, modo)[0] || null; }
 
   async leerPid(pid) { return this.datosModo01(await this.comando(`01${h2(pid)}`), pid); }
 

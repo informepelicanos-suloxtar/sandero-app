@@ -2588,7 +2588,7 @@ function chqAbrir() {
 
 async function chqConectar() {
   $("chqBtnCon").disabled = true;
-  $("chqMsgCon").textContent = "Conectando… (el coche puede tardar hasta 15 segundos en contestar)";
+  $("chqMsgCon").textContent = "Conectando… (probando protocolos OBD-II, puede tardar hasta 30 s)";
   const r = await MOTOR.chq("conectar", { destino: $("chqDestino").value });
   $("chqBtnCon").disabled = false;
   if (!r.ok) { $("chqMsgCon").textContent = r.error; return; }

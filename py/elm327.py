@@ -214,14 +214,39 @@ class ELM327:
                               "otro aparato (cierra la app del móvil o apaga su Bluetooth) o hay que elegir el otro "
                               "modo de conexión: prueba con «Bluetooth LE (buscar)».")
         version = next((l for l in r if "ELM" in l.upper()), " ".join(r))
-        for c in ("ATE0", "ATL0", "ATS0", "ATH0", "ATAT1"):
+        for c in ("ATE0", "ATL0", "ATS0", "ATH0", "ATAT1", "ATST64"):
             self.comando(c)
-        self.comando("ATSP0")
         self.info["version"] = version or "desconocida"
-        r = self.comando("0100", timeout=15)  # el KWP2000 tarda unos segundos en despertar
-        texto = " ".join(r).upper()
-        if any(e in texto for e in ERRORES) or "NO DATA" in texto or not self._hex(r):
-            raise ErrorLector("El lector responde pero el coche no. Pon el contacto (o arranca el motor) y vuelve a probar.")
+        intentos = (
+            ("ATSP0", None, 16, "auto"),
+            ("ATSP6", None, 5, "CAN 11/500"),
+            ("ATSP7", None, 5, "CAN 29/500"),
+            ("ATSP5", None, 6, "KWP rápido"),
+            ("ATSP4", None, 8, "KWP 5-baud"),
+            ("ATSP3", None, 8, "ISO 9141-2"),
+            ("ATSP8", None, 5, "CAN 11/250"),
+            ("ATSP6", "ATSH7E0", 5, "CAN 7E0"),
+        )
+        ok, ultimo = False, ""
+        for sp, sh, ms, etiq in intentos:
+            self.comando(sp, timeout=2)
+            if sh:
+                self.comando(sh, timeout=2)
+            r = self.comando("0100", timeout=ms)
+            if any(len(d) >= 4 for d in self._todas_modo01(r, 0x00)):
+                ok = True
+                break
+            txt = " ".join(r).strip()
+            ultimo = f"{etiq}: {txt[:45] or 'sin respuesta'}"
+            if not txt or "SEARCHING" in txt.upper():
+                self.comando("AT", timeout=1)
+            if sh:
+                self.comando("ATSH7DF", timeout=2)
+        if not ok:
+            raise ErrorLector(
+                f"El lector responde ({self.info['version']}), pero el coche no contesta en ningún protocolo OBD-II. "
+                f"Pon el contacto en posición 2 o arranca el motor y vuelve a probar. [{ultimo}]"
+            )
         proto_n = "".join(self.comando("ATDPN")).upper().lstrip("A")
         self.es_can = proto_n in ("6", "7", "8", "9")
         self.info["protocolo"] = " ".join(self.comando("ATDP"))
@@ -233,13 +258,14 @@ class ELM327:
         soportados = set()
         base, resp = 0x00, primera
         while True:
-            datos = self._datos_modo01(resp, base)
-            if not datos or len(datos) < 4:
+            listas = [d for d in self._todas_modo01(resp, base) if len(d) >= 4]
+            if not listas:
                 break
-            mascara = int.from_bytes(bytes(datos[:4]), "big")
-            for i in range(32):
-                if mascara & (1 << (31 - i)):
-                    soportados.add(base + i + 1)
+            for datos in listas:
+                mascara = int.from_bytes(bytes(datos[:4]), "big")
+                for i in range(32):
+                    if mascara & (1 << (31 - i)):
+                        soportados.add(base + i + 1)
             siguiente = base + 0x20
             if siguiente not in soportados or siguiente > 0xC0:
                 break
@@ -247,12 +273,22 @@ class ELM327:
             resp = self.comando(f"01{base:02X}", timeout=3)
         return soportados
 
-    def _datos_modo01(self, lineas, pid, modo="41"):
+    def _todas_modo01(self, lineas, pid, modo="41"):
         cab = f"{modo}{pid:02X}"
+        out = []
         for l in self._hex(lineas):
-            if l.startswith(cab):
-                return list(bytes.fromhex(l[len(cab):][: (len(l) - len(cab)) // 2 * 2]))
-        return None
+            if not l.startswith(cab):
+                m = re.match(r"^(?:7E[89A-F]|18DAF1[0-9A-F]{2})[0-9A-F]{2}(.+)$", l)
+                if m and m.group(1).startswith(cab):
+                    l = m.group(1)
+                else:
+                    continue
+            out.append(list(bytes.fromhex(l[len(cab):][: (len(l) - len(cab)) // 2 * 2])))
+        return out
+
+    def _datos_modo01(self, lineas, pid, modo="41"):
+        listas = self._todas_modo01(lineas, pid, modo)
+        return listas[0] if listas else None
 
     # --- lecturas
     def leer_pid(self, pid):

@@ -212,7 +212,10 @@ def diagnosticar(filas, averias=None, consumo_real=None, factor_consumo=None, co
     stats["filas_por_s"] = round(len(filas) / dur, 2) if dur else None
 
     en_marcha = lambda f: (f.get("rpm") or 0) > 400
-    caliente = lambda f: (f.get("temp_motor") or 0) >= 80
+    # motor parado SEGURO: con las rpm leídas (con contacto da 256). Sin rpm no se sabe: el 02/12 una grabación sin
+    # ninguna lectura de rpm, con 13,9 V (alternador cargando) y 31 kPa (vacío de ralentí), salía como «motor parado».
+    apagado = lambda f: f.get("rpm") is not None and f["rpm"] <= 400
+    caliente =lambda f: (f.get("temp_motor") or 0) >= 80
     parado = lambda f: (f.get("velocidad") or 0) == 0
     ralenti_cal = lambda f: en_marcha(f) and caliente(f) and parado(f) and f["rpm"] < 1200
     conduciendo = lambda f: en_marcha(f) and (f.get("velocidad") or 0) > 5
@@ -542,7 +545,7 @@ def diagnosticar(filas, averias=None, consumo_real=None, factor_consumo=None, co
             h("aire", "verde", "Buen vacío al ralentí", f"{m:.0f} kPa de media.")
     ts_marcha = [f["t"] for f in filas if en_marcha(f)]
     lejos_de_marcha = lambda f: not ts_marcha or min(abs(f["t"] - t) for t in (ts_marcha[0], ts_marcha[-1])) > 5
-    map_p = serie("map", lambda f: not en_marcha(f) and lejos_de_marcha(f) and
+    map_p = serie("map", lambda f: apagado(f) and lejos_de_marcha(f) and
                   not (ts_marcha and ts_marcha[0] < f["t"] < ts_marcha[-1]))
     if len(map_p) > 3:
         m = statistics.fmean(map_p)
@@ -552,17 +555,29 @@ def diagnosticar(filas, averias=None, consumo_real=None, factor_consumo=None, co
         else:
             h("aire", "verde", "Sensor MAP coherente con el motor parado", f"Marca {m:.0f} kPa (la presión de la calle).")
     umbral_fondo = (acel_min or 15) + 55
-    fondo = sorted(serie("map", lambda f: en_marcha(f) and (f.get("acelerador") or 0) >= umbral_fondo and f["rpm"] > 2000))
+    a_fondo = lambda f: en_marcha(f) and (f.get("acelerador") or 0) >= umbral_fondo and f["rpm"] > 2000
+    fondo = sorted(serie("map", a_fondo))
+    # Las filas repiten la última lectura del MAP, que puede ser de ANTES de pisar: el 28/11 una sola lectura con el
+    # pedal al 39 % contaba como 5 filas «a fondo» y dio una falsa alarma. Un valor alto solo se lee pisando, así que
+    # para «bien» bastan las filas; para avisar hacen falta 3 lecturas NUEVAS a fondo. Menos de 40 kPa con el pedal a
+    # fondo es el pedal leído antes que el MAP (mariposa aún cerrada), no un filtro sucio: no cuenta.
+    fondo_nuevas = sorted(v for _, v, f in _cambios(filas, "map") if a_fondo(f) and v >= 40)
     if len(fondo) >= 5:
         ref = _media(serie("presion_atm")) or _media(map_p) or 100
         m = fondo[int(len(fondo) * 0.9)]
-        stats["map_a_fondo"] = round(m, 1)
-        if ref - m > 12:
+        m_nuevas = fondo_nuevas[int(len(fondo_nuevas) * 0.9)] if len(fondo_nuevas) >= 3 else None
+        if ref - m <= 12:
+            stats["map_a_fondo"] = round(m, 1)
+            h("aire", "verde", "Respira bien a fondo", f"A fondo llega a {m:.0f} kPa (calle {ref:.0f}).")
+        elif m_nuevas is not None and ref - m_nuevas > 12:
+            stats["map_a_fondo"] = round(m_nuevas, 1)
             h("aire", "amarillo", "Le cuesta respirar a fondo",
-              f"Pisando a fondo el colector llega a {m:.0f} kPa y la calle está a {ref:.0f}. Debería acercarse más: "
+              f"Pisando a fondo el colector llega a {m_nuevas:.0f} kPa y la calle está a {ref:.0f}. Debería acercarse más: "
               "filtro de aire sucio o algo que obstruye la admisión. Pierde fuerza y gasta más.", gasto=True)
         else:
-            h("aire", "verde", "Respira bien a fondo", f"A fondo llega a {m:.0f} kPa (calle {ref:.0f}).")
+            h("aire", "gris", "Filtro de aire sin revisar",
+              "Pisó a fondo muy poco rato: el lector no llegó a leer bien la presión del colector. Hace falta pisar a "
+              "fondo unos segundos por encima de 2.000 rpm (en una cuesta o incorporación, con seguridad).")
     elif marcha:
         h("aire", "gris", "Filtro de aire sin revisar",
           "Para comprobarlo hace falta pisar a fondo unos segundos por encima de 2.000 rpm (en una cuesta o incorporación, con seguridad).")
@@ -646,7 +661,7 @@ def diagnosticar(filas, averias=None, consumo_real=None, factor_consumo=None, co
     cerca = lambda f, ts, antes, despues: any(-antes <= f["t"] - t0 < despues for t0 in ts)
     filas_bm = [f for f in filas if f.get("bateria") is not None and en_marcha(f)
                 and not cerca(f, arranques, 0, ESPERA_BATERIA)]
-    filas_bp = [f for f in filas if f.get("bateria") is not None and not en_marcha(f)
+    filas_bp = [f for f in filas if f.get("bateria") is not None and apagado(f)
                 and not cerca(f, arranques, 8, 0) and not cerca(f, paradas, 0, ESPERA_BATERIA)]
     # en marcha hacen falta al menos 40 s de lecturas buenas (unas 3 lecturas del lector)
     bat_m = [f["bateria"] for f in filas_bm] if filas_bm and filas_bm[-1]["t"] - filas_bm[0]["t"] >= 40 else []

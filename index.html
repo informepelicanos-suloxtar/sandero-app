@@ -471,10 +471,10 @@ label.marca{display:flex;gap:10px;align-items:flex-start;margin:12px 0;font-size
         Están en <code>~/coche-obd/registros</code>.</p>
       <div class="barra-ses">
         <div class="pildoras" id="filtroSes">
-          <button data-f="todas" class="activo" onclick="filtrarSesiones('todas')">Todas</button>
+          <button data-f="salidas" class="activo" onclick="filtrarSesiones('salidas')">Salidas reales</button>
           <button data-f="viajes" onclick="filtrarSesiones('viajes')">Viajes (&gt;5 min)</button>
-          <button data-f="reales" onclick="filtrarSesiones('reales')">Solo coche real</button>
           <button data-f="avisos" onclick="filtrarSesiones('avisos')">Con avisos</button>
+          <button data-f="todas" onclick="filtrarSesiones('todas')">Todas</button>
         </div>
         <span class="mensaje-con" id="cuentaSes" style="margin:0"></span>
       </div>
@@ -637,6 +637,7 @@ label.marca{display:flex;gap:10px;align-items:flex-start;margin:12px 0;font-size
           <button class="boton primario chico" onclick="guardarDeposito()">Guardar</button>
         </div>
       </div>
+      <div id="depActual"></div>
       <div id="depTramos"></div>
       <div id="depEntradas" class="vacio">Cargando…</div>
     </div>
@@ -1430,18 +1431,34 @@ function pintarResumen(r){
   cargarSesiones();
 }
 
-let listaSesionesCache = [], filtroSesActual = "todas", datosVisor = {};
+let listaSesionesCache = [], filtroSesActual = "salidas", datosVisor = {}, depositoCache = null;
 let evolMetrica = "temp", evolCursor = null, compararSel = [];
 
 function mezSesion(s){
   const est = s.resumen?.estadisticas || {};
   return est.mezcla_caliente?.media ?? est.correccion_total ?? null;
 }
+function esMicroFantasma(s){
+  if ((s.lector || "").includes("Simulador")) return true;
+  if ((s.prueba?.tipo || "libre") !== "libre") return false;
+  const notasUsr = (s.notas || []).filter(n => (n.t || 0) > 0);
+  const avisos = (s.resumen?.hallazgos || []).some(h => h.nivel === "rojo" || h.nivel === "amarillo");
+  if (notasUsr.length || avisos || !s.fin) return false;
+  const dur = s.resumen?.estadisticas?.duracion_min || 0;
+  const km = s.resumen?.consumo?.km || 0;
+  return dur <= 0.5 && km < 0.05;
+}
 function esViajeReal(s){
   if ((s.lector || "").includes("Simulador") || !s.resumen) return false;
   const dur = s.resumen.estadisticas?.duracion_min || 0;
   const km = s.resumen.consumo?.km || 0;
   return dur >= 5 || km >= 2;
+}
+function esSalidaEvol(s){
+  if ((s.lector || "").includes("Simulador") || !s.resumen) return false;
+  const dur = s.resumen.estadisticas?.duracion_min || 0;
+  const km = s.resumen.consumo?.km || 0;
+  return dur >= 2 || km >= 1;
 }
 function botonesMovil(s){
   const c = JSON.stringify(s.carpeta).replace(/"/g, "&quot;");
@@ -1469,7 +1486,7 @@ function filtrarSesiones(f){
 function pintarAcumulado(lista){
   const p = $("panelAcumulado");
   if (!p) return;
-  const reales = lista.filter(s => !(s.lector || "").includes("Simulador") && s.resumen);
+  const reales = lista.filter(s => !esMicroFantasma(s) && !(s.lector || "").includes("Simulador") && s.resumen);
   let km = 0, litros = 0, min = 0, tCarr = [];
   for (const s of reales) {
     const c = s.resumen?.consumo || {}, est = s.resumen?.estadisticas || {};
@@ -1512,30 +1529,38 @@ function elegirMetricaEvol(m){ evolMetrica = m; evolCursor = null; pintarEvoluci
 function pintarEvolucion(){
   const p = $("panelEvolucion");
   if (!p) return;
-  const viajes = (listaSesionesCache || []).filter(esViajeReal).slice().reverse();
+  const viajes = (listaSesionesCache || []).filter(esSalidaEvol).slice().reverse();
   const pts = viajes.map(s => {
     const est = s.resumen?.estadisticas || {}, c = s.resumen?.consumo || {};
     const mez = mezSesion(s);
+    const ral = est.correccion_ralenti ?? null;
     const lt = est.ltft?.media ?? null;
     const temp = est.temp_motor_en_marcha ?? null;
+    const bat = est.bateria_en_marcha?.media ?? null;
     const l100 = (c.km >= 2 && c.l100 != null) ? c.l100 : null;
     const dia = (s.inicio || "").slice(0, 10);
-    return {s, dia, temp, mez, lt, l100, km: c.km, dur: est.duracion_min};
+    return {s, dia, temp, mez, ral, lt, bat, l100, km: c.km, dur: est.duracion_min};
   });
   const hayTemp = pts.filter(x => x.temp != null).length >= 2;
   const hayMez = pts.filter(x => x.mez != null || x.lt != null).length >= 2;
   const hayL100 = pts.filter(x => x.l100 != null).length >= 2;
-  if (!hayTemp && !hayMez && !hayL100) { p.hidden = true; return; }
-  if (evolMetrica === "temp" && !hayTemp) evolMetrica = hayMez ? "mezcla" : "l100";
-  if (evolMetrica === "mezcla" && !hayMez) evolMetrica = hayTemp ? "temp" : "l100";
-  if (evolMetrica === "l100" && !hayL100) evolMetrica = hayTemp ? "temp" : "mezcla";
+  const hayBat = pts.filter(x => x.bat != null).length >= 2;
+  if (!hayTemp && !hayMez && !hayL100 && !hayBat) { p.hidden = true; return; }
+  if (evolMetrica === "temp" && !hayTemp) evolMetrica = hayMez ? "mezcla" : hayL100 ? "l100" : "bat";
+  if (evolMetrica === "mezcla" && !hayMez) evolMetrica = hayTemp ? "temp" : hayL100 ? "l100" : "bat";
+  if (evolMetrica === "l100" && !hayL100) evolMetrica = hayMez ? "mezcla" : hayTemp ? "temp" : "bat";
+  if (evolMetrica === "bat" && !hayBat) evolMetrica = hayMez ? "mezcla" : "temp";
   p.hidden = false;
 
-  const activos = pts.filter(x => evolMetrica === "temp" ? x.temp != null : evolMetrica === "mezcla" ? (x.mez != null || x.lt != null) : x.l100 != null);
+  const activos = pts.filter(x => evolMetrica === "temp" ? x.temp != null
+    : evolMetrica === "mezcla" ? (x.mez != null || x.lt != null)
+    : evolMetrica === "bat" ? x.bat != null : x.l100 != null);
   const ley = evolMetrica === "temp"
     ? `<span style="color:#ef4444">● Temp. en carretera (°C)</span><span>- - Objetivo termostato (89 °C)</span>`
     : evolMetrica === "mezcla"
-    ? `<span style="color:#ef4444">● Mezcla en caliente (%)</span><span style="color:#8b5cf6">● LTFT medio (%)</span><span>- - Referencia 0 % / +10 % / +20 %</span>`
+    ? `<span style="color:#ef4444">● Mezcla caliente (%)</span><span style="color:#f59e0b">● Ralentí (%)</span><span style="color:#8b5cf6">● LTFT (%)</span><span>- - 0 / +10 / +20 %</span>`
+    : evolMetrica === "bat"
+    ? `<span style="color:#10b981">● Batería en marcha (V)</span><span>- - Rango normal (13,5–14,4 V)</span>`
     : `<span style="color:#2563eb">● Consumo (L/100 km)</span>${ajustesActuales.consumo_real ? `<span>- - Tus repostajes (${String(ajustesActuales.consumo_real).replace(".",",")} L/100)</span>` : ""}`;
 
   p.innerHTML = `<div class="evol-cab">
@@ -1544,21 +1569,21 @@ function pintarEvolucion(){
         <button class="${evolMetrica==="temp"?"activo":""}" onclick="elegirMetricaEvol('temp')" ${hayTemp?"":"disabled"}>🌡 Temp.</button>
         <button class="${evolMetrica==="mezcla"?"activo":""}" onclick="elegirMetricaEvol('mezcla')" ${hayMez?"":"disabled"}>⚖️ Mezcla</button>
         <button class="${evolMetrica==="l100"?"activo":""}" onclick="elegirMetricaEvol('l100')" ${hayL100?"":"disabled"}>⛽ Consumo</button>
+        <button class="${evolMetrica==="bat"?"activo":""}" onclick="elegirMetricaEvol('bat')" ${hayBat?"":"disabled"}>🔋 Batería</button>
       </div>
     </div>
     <div class="evol-info" id="evolInfo">Toca o pasa el ratón por la gráfica para ver cada viaje (${activos.length} salidas reales).</div>
     <canvas class="evol-canvas" id="cvEvol"></canvas>
-    <div class="evol-leyenda">${ley}<span>┃ Intervención de mantenimiento</span></div>`;
+    <div class="evol-leyenda">${ley}<span>┃ 🔧 Mantenimiento / ⛽ Lleno</span></div>`;
 
   const cv = $("cvEvol");
   if (!cv || !cv.clientWidth) return;
-  // Calcular marcas de mantenimiento dentro del rango de fechas
+  // Calcular marcas de mantenimiento y de repostaje lleno dentro del rango de fechas
   const dMin = activos[0].dia, dMax = activos[activos.length - 1].dia;
   const marcasMant = [];
   for (const h of (mantCache?.historial || [])) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(h.fecha || "")) continue;
     if (h.fecha < dMin || h.fecha > dMax) continue;
-    // Posición fraccional respecto a los índices de viajes
     let pos = null;
     const primeroIgualODespues = activos.findIndex(x => x.dia >= h.fecha);
     if (primeroIgualODespues === 0) pos = 0;
@@ -1566,8 +1591,16 @@ function pintarEvolucion(){
     if (pos != null) {
       const resumen = (h.items || [])[0] || "Mantenimiento";
       const corta = resumen.replace(/^Cambio\s+(de\s+)?/i, "").slice(0, 18);
-      marcasMant.push({pos, fecha: h.fecha, texto: `🔧 ${h.fecha.slice(8,10)}/${h.fecha.slice(5,7)} ${corta}`});
+      marcasMant.push({pos, col: "#f59e0b", texto: `🔧 ${h.fecha.slice(8,10)}/${h.fecha.slice(5,7)} ${corta}`});
     }
+  }
+  for (const e of (depositoCache?.entradas || [])) {
+    if (!e.lleno || !e.fecha) continue;
+    const fDia = e.fecha.slice(0, 10);
+    if (fDia < dMin || fDia > dMax) continue;
+    const idxDesp = activos.findIndex(x => (x.s.inicio || "").slice(0, 16) >= e.fecha.slice(0, 16));
+    const pos = idxDesp === 0 ? 0 : idxDesp > 0 ? idxDesp - 0.5 : activos.length - 0.5;
+    marcasMant.push({pos, col: "#10b981", texto: `⛽ ${fDia.slice(8,10)}/${fDia.slice(5,7)} Lleno`});
   }
 
   const dibujarEvol = idx => {
@@ -1591,15 +1624,18 @@ function pintarEvolucion(){
       vals = activos.map(x => x.temp);
       refs = [{v: 89, col: cVer, etq: "89 °C"}];
     } else if (evolMetrica === "mezcla") {
-      vals = activos.flatMap(x => [x.mez, x.lt]).filter(v => v != null);
+      vals = activos.flatMap(x => [x.mez, x.ral, x.lt]).filter(v => v != null);
       refs = [{v: 0, col: cSub, etq: "0 %"}, {v: 10, col: "#b07800", etq: "+10 %"}, {v: 20, col: "#ef4444", etq: "+20 %"}];
+    } else if (evolMetrica === "bat") {
+      vals = activos.map(x => x.bat).filter(v => v != null);
+      refs = [{v: 13.5, col: "#b07800", etq: "13,5 V"}, {v: 14.4, col: cVer, etq: "14,4 V"}];
     } else {
       vals = activos.map(x => x.l100);
       if (ajustesActuales.consumo_real) refs = [{v: ajustesActuales.consumo_real, col: cVer, etq: `${String(ajustesActuales.consumo_real).replace(".",",")}`}];
     }
-    let min = Math.min(...vals, ...(evolMetrica === "temp" ? [76, 89] : evolMetrica === "mezcla" ? [0] : []));
-    let max = Math.max(...vals, ...(evolMetrica === "temp" ? [93] : evolMetrica === "mezcla" ? [22] : []));
-    if (max - min < 2) { max += 2; min -= 2; }
+    let min = Math.min(...vals, ...(evolMetrica === "temp" ? [76, 89] : evolMetrica === "mezcla" ? [0] : evolMetrica === "bat" ? [13.0] : []));
+    let max = Math.max(...vals, ...(evolMetrica === "temp" ? [93] : evolMetrica === "mezcla" ? [22] : evolMetrica === "bat" ? [14.6] : []));
+    if (max - min < (evolMetrica === "bat" ? 0.6 : 2)) { const d = evolMetrica === "bat" ? 0.3 : 2; max += d; min -= d; }
     const margen = (max - min) * 0.1;
     min -= margen; max += margen;
     const yPos = v => padT + (1 - (v - min) / (max - min)) * ah;
@@ -1619,13 +1655,13 @@ function pintarEvolucion(){
       ctx.fillText(r.etq, W - padR - ctx.measureText(r.etq).width - 2, y - 3);
     }
 
-    // marcas de mantenimiento
+    // marcas de mantenimiento y repostajes
     for (const m of marcasMant) {
-      const mx = xPos(m.pos);
-      ctx.save(); ctx.strokeStyle = "#f59e0b"; ctx.setLineDash([4, 3]); ctx.lineWidth = 1.5;
+      const mx = xPos(m.pos), colM = m.col || "#f59e0b";
+      ctx.save(); ctx.strokeStyle = colM; ctx.setLineDash([4, 3]); ctx.lineWidth = 1.5;
       ctx.beginPath(); ctx.moveTo(mx, padT - 4); ctx.lineTo(mx, H - padB); ctx.stroke();
       ctx.restore();
-      ctx.fillStyle = "#f59e0b";
+      ctx.fillStyle = colM;
       const tw = ctx.measureText(m.texto).width;
       ctx.fillText(m.texto, Math.max(padL, Math.min(W - padR - tw, mx - tw / 2)), 13);
     }
@@ -1647,9 +1683,11 @@ function pintarEvolucion(){
 
     if (evolMetrica === "temp") pintarSerie(x => x.temp, "#ef4444", 2.2);
     else if (evolMetrica === "mezcla") {
+      pintarSerie(x => x.ral, "#f59e0b", 1.5);
       pintarSerie(x => x.lt, "#8b5cf6", 1.8);
       pintarSerie(x => x.mez, "#ef4444", 2.2);
-    } else pintarSerie(x => x.l100, "#2563eb", 2.2);
+    } else if (evolMetrica === "bat") pintarSerie(x => x.bat, "#10b981", 2.2);
+    else pintarSerie(x => x.l100, "#2563eb", 2.2);
 
     // cursor vertical
     if (idx != null && activos[idx]) {
@@ -1661,10 +1699,11 @@ function pintarEvolucion(){
 
     // etiquetas ejes Y y X
     ctx.fillStyle = cSub;
-    const ud = evolMetrica === "temp" ? "°" : evolMetrica === "mezcla" ? "%" : "";
-    ctx.fillText(`${Math.round(max)}${ud}`, 2, padT + 6);
-    ctx.fillText(`${Math.round((min + max) / 2)}${ud}`, 2, padT + ah / 2 + 4);
-    ctx.fillText(`${Math.round(min)}${ud}`, 2, H - padB);
+    const ud = evolMetrica === "temp" ? "°" : evolMetrica === "mezcla" ? "%" : evolMetrica === "bat" ? "V" : "";
+    const fmtY = v => evolMetrica === "bat" ? v.toFixed(1).replace(".", ",") : Math.round(v);
+    ctx.fillText(`${fmtY(max)}${ud}`, 2, padT + 6);
+    ctx.fillText(`${fmtY((min + max) / 2)}${ud}`, 2, padT + ah / 2 + 4);
+    ctx.fillText(`${fmtY(min)}${ud}`, 2, H - padB);
 
     const fmtDia = d => d ? `${d.slice(8,10)}/${d.slice(5,7)}` : "";
     ctx.fillText(fmtDia(activos[0].dia), padL, H - 6);
@@ -1680,7 +1719,7 @@ function pintarEvolucion(){
       const it = activos[idx], cArg = JSON.stringify(it.s.carpeta).replace(/"/g, "&quot;");
       const fTxt = new Date(it.s.inicio).toLocaleString("es-ES", {day:"numeric", month:"short", hour:"2-digit", minute:"2-digit"});
       const pc = v => v == null ? "–" : `${v > 0 ? "+" : ""}${n1(v)} %`;
-      info.innerHTML = `<b>${esc(fTxt)}</b>${it.km ? ` · ${n1(it.km)} km` : ""}${it.temp != null ? ` · 🌡 <b>${Math.round(it.temp)} °C</b>` : ""}${it.mez != null ? ` · Mezcla <b>${pc(it.mez)}</b>` : ""}${it.lt != null ? ` · LTFT <b>${pc(it.lt)}</b>` : ""}${it.l100 != null ? ` · ⛽ <b>${n1(it.l100)} L/100</b>` : ""} <button class="boton chico" style="margin-left:auto" onclick="irAGraficasSesion(${cArg})">📈 Abrir viaje</button>`;
+      info.innerHTML = `<b>${esc(fTxt)}</b>${it.km ? ` · ${n1(it.km)} km` : ""}${it.temp != null ? ` · 🌡 <b>${Math.round(it.temp)} °C</b>` : ""}${it.mez != null ? ` · Mezcla <b>${pc(it.mez)}</b>` : ""}${it.ral != null ? ` · Ralentí <b>${pc(it.ral)}</b>` : ""}${it.lt != null ? ` · LTFT <b>${pc(it.lt)}</b>` : ""}${it.bat != null ? ` · 🔋 <b>${String(it.bat.toFixed(2)).replace(".",",")} V</b>` : ""}${it.l100 != null ? ` · ⛽ <b>${n1(it.l100)} L/100</b>` : ""} <button class="boton chico" style="margin-left:auto" onclick="irAGraficasSesion(${cArg})">📈 Abrir viaje</button>`;
     }
   };
   dibujarEvol(evolCursor != null && evolCursor < activos.length ? evolCursor : activos.length - 1);
@@ -1776,6 +1815,7 @@ function pintarBarraYComparador(){
 
 function recargarSesiones(){ sesionesVistas = ""; datosVisor = {}; visoresActivos = {}; cargarSesiones(); }
 async function cargarSesiones(){
+  if (!depositoCache) { try { depositoCache = await api("/api/deposito"); } catch {} }
   const lista = await api("/api/sesiones");
   const clave = JSON.stringify(lista); if (clave===sesionesVistas) return; sesionesVistas = clave;
   listaSesionesCache = lista;
@@ -1787,13 +1827,14 @@ async function cargarSesiones(){
 function pintarListaSesiones(){
   visoresActivos = {};
   const todas = listaSesionesCache || [];
+  const ocultas = todas.filter(esMicroFantasma).length;
   const lista = todas.filter(s => {
+    if (filtroSesActual === "salidas") return !esMicroFantasma(s);
     if (filtroSesActual === "viajes") return esViajeReal(s);
-    if (filtroSesActual === "reales") return !(s.lector || "").includes("Simulador");
     if (filtroSesActual === "avisos") return (s.resumen?.hallazgos || []).some(h => h.nivel === "rojo" || h.nivel === "amarillo");
     return true;
   });
-  if ($("cuentaSes")) $("cuentaSes").textContent = `${lista.length} de ${todas.length}`;
+  if ($("cuentaSes")) $("cuentaSes").textContent = `${lista.length} de ${todas.length}` + (filtroSesActual === "salidas" && ocultas ? ` (${ocultas} micro-conexiones vacías ocultas)` : "");
   if (!lista.length) { $("sesiones").className = "vacio"; $("sesiones").innerHTML = "No hay grabaciones con este filtro."; return; }
   $("sesiones").className = "";
   $("sesiones").innerHTML = lista.map(s => {
@@ -2223,10 +2264,27 @@ async function ajustarDesdeDeposito(f){
   cargarDeposito();
 }
 function pintarDeposito(d){
-  const ent = $("depEntradas"), trs = $("depTramos");
+  const ent = $("depEntradas"), trs = $("depTramos"), act = $("depActual");
   if (!ent || !trs || !d || d.error) return;
+  depositoCache = d;
   const num = (x, dec = 1) => x == null ? "" : Number(x).toLocaleString("es-ES", {maximumFractionDigits: dec});
   const fecha = s => s ? new Date(s).toLocaleString("es-ES", {weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"}) : "";
+  if (act) {
+    const a = d.actual;
+    if (a) {
+      const col = a.litros_quedan <= 7 ? "var(--rojo)" : a.litros_quedan <= 13 ? "var(--amarillo)" : "var(--verde)";
+      act.innerHTML = `<div class="dep-tramo" style="border-left:4px solid ${col};margin-bottom:10px">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px">
+          <span>Quedan aprox. <b style="font-size:19px">${num(a.litros_quedan)} L</b> (${a.pct_queda} %)</span>
+          ${a.km_hasta_reserva != null ? `<span>Autonomía hasta reserva (~6 L): <b>~${num(a.km_hasta_reserva, 0)} km</b></span>` : ""}
+        </div>
+        <div class="barra-prog" style="margin:8px 0 6px"><div style="width:${Math.max(3, Math.min(100, a.pct_queda))}%;background:${col}"></div></div>
+        <small style="color:var(--sub)">Desde el último ${esc(a.desde_tipo)} (${esc(fecha(a.desde_fecha))}): <b>${num(a.km_recorridos)} km</b> y <b>${num(a.litros_gastados, 2)} L</b> gastados${a.l100_este_deposito != null ? ` (${num(a.l100_este_deposito)} L/100 en ${a.grabaciones} salidas)` : ""}${a.km_cuadro_estimado ? ` · cuadro est. <b>~${num(a.km_cuadro_estimado, 0)} km</b>` : ""}.</small>
+      </div>`;
+    } else {
+      act.innerHTML = "";
+    }
+  }
   trs.innerHTML = (d.tramos || []).map(t => {
     const a = t.app || {};
     const comp = a.l100 != null

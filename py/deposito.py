@@ -206,12 +206,13 @@ def _ultimo_csv(ruta, columna):
 
 
 def km_centralita_reciente(registros):
-    """El último «km desde el borrado» leído del coche (grabación real más nueva), para apuntarlo en cada entrada."""
+    """El mayor «km desde el borrado» entre las últimas grabaciones reales (evita que una micro-conexión sin CSV dé un valor viejo)."""
     try:
         carpetas = sorted((c for c in Path(registros).iterdir() if c.is_dir()), reverse=True)
     except OSError:
         return None
-    for c in carpetas[:20]:
+    mejor = None
+    for c in carpetas[:15]:
         try:
             s = json.loads((c / "sesion.json").read_text())
         except (OSError, ValueError):
@@ -222,8 +223,10 @@ def km_centralita_reciente(registros):
         if v is None:
             v = (s.get("averias") or {}).get("km_desde_borrado")
         if v is not None:
-            return int(v)
-    return None
+            mejor = max(mejor, int(v)) if mejor is not None else int(v)
+            if mejor is not None and _ultimo_csv(c / "datos.csv", "km_desde_borrado") is not None:
+                break
+    return mejor
 
 
 def _app_en(registros, desde, hasta, desde_km_centralita=None):
@@ -261,9 +264,54 @@ def _app_en(registros, desde, hasta, desde_km_centralita=None):
     return {"litros": round(litros, 2), "km": round(km, 1), "grabaciones": n, "viejas": viejas}
 
 
+def _estado_actual(d, registros, trs):
+    """Cuánto queda aproximadamente en el depósito ahora mismo, a partir de la última referencia apuntada y lo grabado."""
+    es = d.get("entradas") or []
+    cap = float(d.get("capacidad_litros") or CAPACIDAD)
+    RESERVA_L = 6.0  # en el Sandero de Saúl la reserva salta con ~6 L en el menú oculto (medido el 24/11/2026)
+    ref_idx = next((i for i in range(len(es) - 1, -1, -1)
+                    if es[i].get("lleno") or es[i].get("litros_deposito") is not None), None)
+    if ref_idx is None:
+        return None
+    ref = es[ref_idx]
+    nivel_ini = cap if ref.get("lleno") else float(ref["litros_deposito"]) + float(ref.get("litros_echados") or 0)
+    echados_despues = sum(float(x.get("litros_echados") or 0) for x in es[ref_idx + 1:])
+    app = _app_en(registros, ref["fecha"], None)
+    kc_hoy = km_centralita_reciente(registros)
+    km_ecu = round((kc_hoy - ref["km_centralita"]) * KM_CENTRALITA, 1) \
+        if (kc_hoy and ref.get("km_centralita") and kc_hoy > ref["km_centralita"]) else 0.0
+    km_hechos = round(max(app["km"], km_ecu), 1)
+    # Consumo de referencia para la autonomía: último lleno real si lo hay; si no, lo calculado en este depósito o 8,6
+    tramo_lleno = next((t for t in reversed(trs) if "lleno" in (t.get("como") or "")), None)
+    l100_ref = (tramo_lleno["l100"] if tramo_lleno else None) or (round(app["litros"] / app["km"] * 100, 1) if app["km"] >= 15 else 8.6)
+    # Si hubo algún trayecto sin grabar (km_ecu > app["km"]), prorratear esos km que faltan
+    litros_gastados = app["litros"]
+    if km_ecu > app["km"] + 3:
+        litros_gastados += (km_ecu - app["km"]) * l100_ref / 100.0
+    litros_gastados = round(litros_gastados, 2)
+    quedan = round(max(0.0, min(cap, nivel_ini + echados_despues - litros_gastados)), 1)
+    hasta_reserva_l = max(0.0, quedan - RESERVA_L)
+    km_hasta_reserva = int(round(hasta_reserva_l / l100_ref * 100)) if l100_ref > 0 else None
+    km_cuadro_est = int(round(ref["km"] + km_hechos)) if ref.get("km") else None
+    return {
+        "desde_fecha": ref["fecha"],
+        "desde_tipo": "lleno" if ref.get("lleno") else "lectura del cuadro",
+        "nivel_inicial": round(nivel_ini + echados_despues, 1),
+        "km_recorridos": km_hechos,
+        "km_grabados": app["km"],
+        "grabaciones": app["grabaciones"],
+        "litros_gastados": litros_gastados,
+        "l100_este_deposito": round(app["litros"] / app["km"] * 100, 1) if app["km"] >= 10 else None,
+        "litros_quedan": quedan,
+        "pct_queda": int(round(quedan / cap * 100)),
+        "km_hasta_reserva": km_hasta_reserva,
+        "l100_autonomia": l100_ref,
+        "km_cuadro_estimado": km_cuadro_est,
+    }
+
+
 def vista(base, registros, factor=None):
-    """Para la web: las entradas (la más nueva arriba) y cada tramo con el consumo real, lo que calculó la app y,
-    si hay datos de sobra, el factor de cálculo que haría cuadrar la app con la realidad."""
+    """Para la web: las entradas (la más nueva arriba), el estado actual del depósito y cada tramo con el consumo real."""
     d = cargar(base)
     factor = factor or 1.0
     trs = tramos(d)
@@ -277,5 +325,6 @@ def vista(base, registros, factor=None):
             f = round(factor * t["l100"] / app["l100"], 2)
             if 0.5 <= f <= 2 and abs(f - factor) >= 0.02:
                 t["factor_sugerido"] = f
-    return {"capacidad_litros": d["capacidad_litros"], "factor_actual": factor,
+    actual = _estado_actual(d, registros, trs)
+    return {"capacidad_litros": d["capacidad_litros"], "factor_actual": factor, "actual": actual,
             "entradas": list(reversed(d["entradas"])), "tramos": list(reversed(trs))}

@@ -118,11 +118,32 @@ class Grabacion:
         with self.lock:
             (self.carpeta / "sesion.json").write_text(json.dumps(self.sesion, ensure_ascii=False, indent=2))
 
+    def _es_fantasma(self, min_filas=10):
+        """Micro-conexión libre sin interés (apagado de contacto, reconexión breve sin moverse ni averías ni marcas)."""
+        if self.prueba != "libre":
+            return False
+        if self.filas < min_filas:
+            return True
+        notas_usuario = [n for n in (self.sesion.get("notas") or []) if (n.get("t") or 0) > 0]
+        av = self.sesion.get("averias") or {}
+        hay_dtc = any(av.get(k) for k in ("guardadas", "pendientes", "permanentes"))
+        if notas_usuario or hay_dtc:
+            return False
+        dur = (self.memoria[-1]["t"] - self.memoria[0]["t"]) if len(self.memoria) >= 2 else 0
+        motor_encendido = any((f.get("rpm") or 0) > 400 for f in self.memoria)
+        if not motor_encendido and dur < 60:
+            return True
+        km = sum((a.get("velocidad") or 0) * min(b["t"] - a["t"], 5) / 3600
+                 for a, b in zip(self.memoria, self.memoria[1:]) if b["t"] > a["t"])
+        if dur < 20 and km < 0.05:
+            return True
+        return False
+
     def cerrar(self, min_filas=10):
         self.sesion["fin"] = datetime.now().isoformat(timespec="seconds")
         self.guardar_sesion()
         self.f.close()
-        if self.prueba == "libre" and self.filas < min_filas:  # grabaciones vacías: fuera
+        if self._es_fantasma(min_filas=min_filas):  # grabaciones vacías o micro-conexiones fantasma: fuera
             shutil.rmtree(self.carpeta, ignore_errors=True)
             return None
         try:

@@ -10,7 +10,7 @@
  */
 (() => {
 "use strict";
-const VERSION = "a2ed2da824";
+const VERSION = "fae1945890";
 const PY = ["pids.py", "averias.py", "diagnostico.py", "analisis.py", "rutas.py", "deposito.py", "servidor.py", "elm327.py", "simulador.py", "movil_py.py"];
 const espera = ms => new Promise(r => setTimeout(r, ms));
 const h2 = n => n.toString(16).toUpperCase().padStart(2, "0");
@@ -625,7 +625,7 @@ async function chq(accion, a = {}) {
 
 // ------------------------------------------------------------------ el lector (lo que hace el hilo de servidor.py)
 
-const Lec = { elm: null, t: null, demo: false, auto: true, conectando: false, ultimaOk: 0, ciclo: 0, vuelta: 0, listas: null };
+const Lec = { elm: null, t: null, demo: false, auto: true, conectando: false, ultimaOk: 0, calladoMs: 0, ciclo: 0, vuelta: 0, listas: null };
 let cola = Promise.resolve();
 function enCola(fn) {  // una sola conversación con el lector a la vez
   const p = cola.then(() => fn());
@@ -723,6 +723,7 @@ async function unaVuelta() {
 }
 
 async function cocheCallado(elm) {  // contacto quitado: reintenta despertar a la centralita cada pocos segundos
+  Lec.calladoMs = Date.now();
   M.coche_callado();
   const vuelve = await enCola(async () => {
     await elm.comando("ATPC");
@@ -732,7 +733,7 @@ async function cocheCallado(elm) {  // contacto quitado: reintenta despertar a l
     if (v != null) M.bateria(v.toFixed(2));
     return false;
   });
-  if (vuelve) { Lec.ultimaOk = Date.now(); M.coche_vuelve(); } else await espera(3000);
+  if (vuelve) { Lec.ultimaOk = Date.now(); Lec.calladoMs = 0; M.coche_vuelve(); } else await espera(3000);
 }
 
 async function leerAverias() {
@@ -768,6 +769,7 @@ async function borrarAverias() {
 async function reconectarSolo() {  // como el hilo «reconectar» de servidor.py: vuelve a conectar si se corta
   if (!M || !Lec.auto || Lec.elm || Lec.conectando) return;
   if (CHQ.elm || otroCoche()) return;  // el lector está en otro coche (chequeo): no grabarlo como si fuera el Sandero
+  if (Lec.calladoMs && Date.now() - Lec.calladoMs < 35000) return;  // acaba de quitar el contacto: no abrir micro-grabación vacía
   if (JSON.parse(M.get("/api/ajustes")).ultimo_lector !== "ble") return;
   if (!(await lectorRecordado())) return;  // sin lector recordado hay que pulsar Conectar
   await conectar("ble");
